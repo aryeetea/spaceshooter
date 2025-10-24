@@ -1,0 +1,551 @@
+ <!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Space Shooter - Rocket & Boss (Fixed)</title>
+
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.7.77/Tone.js"></script>
+
+  <style>
+    :root { --glow: rgba(0,255,255,0.25); }
+    body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: radial-gradient(1000px 600px at 50% 40%, #091223, #02030a);
+      color: #fff;
+      font-family: 'Orbitron', sans-serif;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 100vh;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      border-radius: 12px;
+      box-shadow: 0 0 20px cyan, inset 0 0 30px var(--glow);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="800" height="600"></canvas>
+
+  <script>
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    let gameStarted = false;
+    let gameOver = false;   // covers both lose and win end states
+    let youWin = false;
+    let audioStarted = false;
+    const keys = {};
+    let score = 0;
+
+    // --- Tone.js sound setup (balanced & lightweight) ---
+    const shootSound = new Tone.FMSynth({
+      harmonicity: 2.5,
+      modulationIndex: 12,
+      oscillator: { type: "sine" },
+      modulation: { type: "square" },
+      envelope: { attack: 0.003, decay: 0.05, sustain: 0.05, release: 0.08 }
+    }).toDestination();
+
+    const explosionNoise = new Tone.NoiseSynth({
+      noise: { type: "white" },
+      envelope: { attack: 0.001, decay: 0.22, sustain: 0.0, release: 0.05 }
+    }).toDestination();
+
+    const bossBlast = new Tone.MetalSynth({
+      frequency: 160,
+      envelope: { attack: 0.001, decay: 0.18, release: 0.18 },
+      harmonicity: 5.1,
+      modulationIndex: 28,
+      resonance: 3000,
+      octaves: 1.2
+    }).toDestination();
+
+    const winChime = new Tone.PolySynth(Tone.Synth).toDestination();
+
+    // --- Entities ---
+    const player = {
+      x: 370, y: 500, w: 34, h: 66, // rocket bounding box
+      bullets: [],
+      speed: 7,
+      alive: true
+    };
+
+    const enemies = [];
+    let enemySpawnRate = 0.02;
+
+    // Boss
+    let boss = null;
+    const bossBullets = [];
+    const BOSS_BULLET_CAP = 160; // hard cap to prevent overload
+
+    function spawnEnemy() {
+      enemies.push({
+        x: Math.random() * (canvas.width - 50) + 10,
+        y: -40,
+        w: 42, h: 42,
+        speed: 2 + Math.random()*1.25
+      });
+    }
+
+    class Bullet {
+      constructor(x, y, vy = -10, w = 6, h = 16) {
+        this.x = x; this.y = y; this.vy = vy; this.w = w; this.h = h;
+      }
+      update() { this.y += this.vy; }
+      draw() {
+        const grd = ctx.createLinearGradient(this.x, this.y, this.x, this.y + this.h);
+        grd.addColorStop(0, "#ffffe0");
+        grd.addColorStop(1, "#ffd966");
+        ctx.fillStyle = grd;
+        ctx.fillRect(this.x, this.y, this.w, this.h);
+      }
+    }
+
+    class Boss {
+      constructor() {
+        this.w = 180; this.h = 100;
+        this.x = (canvas.width - this.w)/2;
+        this.y = 60;
+        this.speedX = 2.2;
+        this.hp = 120;  // boss health
+        this.fireCooldown = 0;
+        this.patternTick = 0;
+      }
+      update() {
+        // move side to side
+        this.x += this.speedX;
+        if (this.x <= 20 || this.x + this.w >= canvas.width - 20) this.speedX *= -1;
+
+        if (gameOver) return; // do not keep firing after end
+
+        // shooting patterns (rate-limited)
+        this.patternTick++;
+        this.fireCooldown--;
+        if (this.fireCooldown <= 0) {
+          if (this.patternTick % 180 < 90) {
+            this.fireSpread(5, 2.8);
+            this.fireCooldown = 28;
+          } else {
+            this.fireStraight(3, 5.2);
+            this.fireCooldown = 22;
+          }
+        }
+      }
+      fireSpread(count, speed) {
+        if (bossBullets.length > BOSS_BULLET_CAP) return;
+        const centerX = this.x + this.w/2;
+        const baseAngle = Math.PI/2; // downward
+        const spread = Math.PI/6; // 30°
+        for (let i = 0; i < count; i++) {
+          const t = (i/(count-1)) - 0.5;
+          const angle = baseAngle + t*spread;
+          const vx = Math.cos(angle) * speed;
+          const vy = Math.sin(angle) * speed;
+          bossBullets.push({ x: centerX-4, y: this.y+this.h-10, vx, vy, r: 6 });
+        }
+        bossBlast.triggerAttackRelease("32n");
+      }
+      fireStraight(volleys, speed) {
+        if (bossBullets.length > BOSS_BULLET_CAP) return;
+        const step = this.w / (volleys+1);
+        for (let i = 1; i <= volleys; i++) {
+          const bx = this.x + step*i;
+          bossBullets.push({ x: bx, y: this.y+this.h-10, vx: 0, vy: speed, r: 6 });
+        }
+        bossBlast.triggerAttackRelease("16n");
+      }
+      draw() {
+        const cx = this.x + this.w/2;
+        // dome
+        ctx.fillStyle = "#8ad3ff";
+        ctx.beginPath();
+        ctx.ellipse(cx, this.y + 30, this.w*0.28, 22, 0, Math.PI, 0);
+        ctx.fill();
+        // hull
+        const grd = ctx.createLinearGradient(this.x, this.y+50, this.x, this.y+this.h);
+        grd.addColorStop(0, "#d0d5d8"); grd.addColorStop(1, "#7e8a94");
+        ctx.fillStyle = grd;
+        ctx.beginPath();
+        ctx.ellipse(cx, this.y + 70, this.w*0.55, 28, 0, 0, Math.PI*2);
+        ctx.fill();
+        // lights
+        for (let i=0;i<6;i++){
+          const lx = this.x + 20 + i*((this.w-40)/5);
+          ctx.fillStyle = (Date.now()/200 + i)%2<1 ? "#ff5" : "#fa5";
+          ctx.beginPath(); ctx.arc(lx, this.y+70, 5, 0, Math.PI*2); ctx.fill();
+        }
+      }
+      hit(dmg) { this.hp = Math.max(0, this.hp - dmg); }
+      get alive(){ return this.hp > 0; }
+    }
+
+    // --- Controls ---
+    window.addEventListener("keydown", e => {
+      if (["ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault();
+      keys[e.code] = true;
+    });
+    window.addEventListener("keyup", e => {
+      if (["ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault();
+      keys[e.code] = false;
+    });
+
+    // --- Game helpers ---
+    function resetGame() {
+      player.x = 370; player.y = 500; player.bullets = []; player.alive = true;
+      enemies.length = 0;
+      bossBullets.length = 0;
+      boss = null;
+      score = 0;
+      gameOver = false;
+      youWin = false;
+      gameStarted = true;
+      enemySpawnRate = 0.02;
+      loop();
+    }
+
+    let shootCooldown = 0;
+
+    function handlePlayer() {
+      if (keys["ArrowLeft"] && player.x > 10) player.x -= player.speed;
+      if (keys["ArrowRight"] && player.x < canvas.width - player.w - 10) player.x += player.speed;
+
+      if (keys["Space"] && shootCooldown <= 0 && player.bullets.length < 7) {
+        const left = player.x + 8;
+        const right = player.x + player.w - 14;
+        player.bullets.push(new Bullet(left, player.y - 6, -11, 5, 14));
+        player.bullets.push(new Bullet(right, player.y - 6, -11, 5, 14));
+        shootSound.triggerAttackRelease("C6", "8n");
+        shootCooldown = 8;
+      }
+      if (shootCooldown > 0) shootCooldown--;
+    }
+
+    function update() {
+      if (!gameStarted || gameOver) return;
+
+      // spawn enemies until boss enters
+      if (!boss && Math.random() < enemySpawnRate) spawnEnemy();
+
+      handlePlayer();
+
+      // bullets
+      for (let i = player.bullets.length - 1; i >= 0; i--) {
+        const b = player.bullets[i];
+        b.update();
+        if (b.y < -20) player.bullets.splice(i, 1);
+      }
+
+      // enemies
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const e = enemies[i];
+        e.y += e.speed;
+        if (e.y > canvas.height + 40) { enemies.splice(i, 1); continue; }
+
+        // bullet vs enemy
+        let destroyed = false;
+        for (let bi = player.bullets.length - 1; bi >= 0; bi--) {
+          const b = player.bullets[bi];
+          if (rectOverlap(b, e)) {
+            enemies.splice(i, 1);
+            player.bullets.splice(bi, 1);
+            explosionNoise.triggerAttackRelease("8n");
+            score++;
+            if (score % 10 === 0 && enemySpawnRate < 0.035) enemySpawnRate += 0.002;
+            destroyed = true;
+            break;
+          }
+        }
+        if (destroyed) continue;
+
+        // enemy vs player
+        if (rectOverlap(e, player)) {
+          onPlayerHit();
+          return;
+        }
+      }
+
+      // bring in boss once enough score
+      if (!boss && score >= 25) {
+        boss = new Boss();
+      }
+
+      // boss logic
+      if (boss) {
+        boss.update();
+
+        // player bullets vs boss
+        for (let bi = player.bullets.length - 1; bi >= 0; bi--) {
+          const b = player.bullets[bi];
+          if (rectOverlap(b, {x: boss.x, y: boss.y, w: boss.w, h: boss.h})) {
+            player.bullets.splice(bi, 1);
+            boss.hit(2);
+          }
+        }
+
+        // win condition
+        if (!boss.alive) {
+          doWin();
+          return;
+        }
+      }
+
+      // boss bullets
+      for (let i = bossBullets.length - 1; i >= 0; i--) {
+        const bb = bossBullets[i];
+        bb.x += bb.vx; bb.y += bb.vy;
+
+        // cull
+        if (bb.y > canvas.height + 24 || bb.x < -24 || bb.x > canvas.width + 24) {
+          bossBullets.splice(i, 1); continue;
+        }
+        // hit player?
+        if (circleRectOverlap(bb.x, bb.y, bb.r, player)) {
+          onPlayerHit();
+          return;
+        }
+      }
+    }
+
+    function onPlayerHit() {
+      explosionNoise.triggerAttackRelease("8n");
+      gameOver = true;
+      youWin = false;
+      player.alive = false;
+      // stop further firing
+      bossBullets.length = 0;
+    }
+
+    function doWin() {
+      // clear the arena and celebrate
+      boss = null;
+      enemies.length = 0;
+      bossBullets.length = 0;
+      gameOver = true;
+      youWin = true;
+      score += 25;
+
+      // little victory arpeggio
+      try {
+        winChime.triggerAttackRelease(["C5","E5","G5"], "8n");
+        setTimeout(()=>winChime.triggerAttackRelease(["D5","F#5","A5"], "8n"), 120);
+        setTimeout(()=>winChime.triggerAttackRelease(["E5","G5","B5"], "4n"), 240);
+      } catch {}
+    }
+
+    function drawBackgroundStars() {
+      ctx.save();
+      for (let i=0;i<60;i++){
+        const x = (i*137 + (Date.now()/40|0)) % canvas.width;
+        const y = (i*211 + (Date.now()/60|0)) % canvas.height;
+        ctx.fillStyle = i % 9 === 0 ? "#8ff" : "#fff";
+        ctx.fillRect(x, y, 2, 2);
+      }
+      ctx.restore();
+    }
+
+    function drawRocket(p) {
+      const {x,y,w,h} = p;
+      ctx.save();
+      ctx.translate(x, y);
+
+      // flame
+      if (!gameOver) {
+        const flameLen = 14 + Math.abs(Math.sin(Date.now()/80))*12;
+        const flameGrad = ctx.createLinearGradient(w/2, h, w/2, h+flameLen);
+        flameGrad.addColorStop(0, "#fff5a8");
+        flameGrad.addColorStop(0.6, "#ff8a00");
+        flameGrad.addColorStop(1, "rgba(255, 0, 0, 0.2)");
+        ctx.fillStyle = flameGrad;
+        ctx.beginPath();
+        ctx.moveTo(w/2, h);
+        ctx.lineTo(w/2 - 6, h + flameLen);
+        ctx.lineTo(w/2 + 6, h + flameLen);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // body
+      const bodyGrad = ctx.createLinearGradient(0, 0, 0, h);
+      bodyGrad.addColorStop(0, "#cfd8e3");
+      bodyGrad.addColorStop(1, "#8aa1b2");
+      ctx.fillStyle = bodyGrad;
+      ctx.strokeStyle = "#0ff";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(w/2, 0);
+      ctx.lineTo(w, h*0.35);
+      ctx.lineTo(w*0.75, h*0.35);
+      ctx.lineTo(w*0.75, h*0.8);
+      ctx.lineTo(w*0.25, h*0.8);
+      ctx.lineTo(w*0.25, h*0.35);
+      ctx.lineTo(0, h*0.35);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // window
+      ctx.fillStyle = "#6bd4ff";
+      ctx.beginPath();
+      ctx.arc(w/2, h*0.45, 7, 0, Math.PI*2);
+      ctx.fill();
+
+      // fins
+      ctx.fillStyle = "#ff4d4d";
+      ctx.beginPath();
+      ctx.moveTo(0, h*0.58);
+      ctx.lineTo(-10, h*0.78);
+      ctx.lineTo(w*0.25, h*0.78);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(w, h*0.58);
+      ctx.lineTo(w+10, h*0.78);
+      ctx.lineTo(w*0.75, h*0.78);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawUI() {
+      // score
+      ctx.fillStyle = "#cfffff";
+      ctx.font = "18px Orbitron";
+      ctx.textAlign = "left";
+      ctx.fillText(`Score: ${score}`, 14, 26);
+
+      // boss HP bar
+      if (boss) {
+        const barW = 360, barH = 16;
+        const bx = (canvas.width - barW)/2, by = 14;
+        ctx.fillStyle = "rgba(255,255,255,0.2)";
+        ctx.fillRect(bx, by, barW, barH);
+        const pct = boss.hp / 120;
+        const grd = ctx.createLinearGradient(bx, by, bx+barW, by);
+        grd.addColorStop(0, "#ff6363");
+        grd.addColorStop(1, "#ffa463");
+        ctx.fillStyle = grd;
+        ctx.fillRect(bx, by, Math.max(0, barW*pct), barH);
+        ctx.strokeStyle = "#fff";
+        ctx.strokeRect(bx, by, barW, barH);
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#fff";
+        ctx.fillText("BOSS", canvas.width/2, by + barH + 16);
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawBackgroundStars();
+
+      if (!gameStarted) {
+        ctx.fillStyle = "white";
+        ctx.font = "40px Orbitron";
+        ctx.textAlign = "center";
+        ctx.fillText("SPACE SHOOTER", 400, 230);
+        ctx.font = "20px Orbitron";
+        ctx.fillText("Press ENTER to Start", 400, 280);
+        ctx.font = "14px Orbitron";
+        ctx.fillText("← → move   •   Space shoot", 400, 315);
+        return;
+      }
+
+      if (player.alive) drawRocket(player);
+
+      // bullets
+      player.bullets.forEach(b => b.draw());
+
+      // enemies
+      ctx.fillStyle = "#ff6666";
+      enemies.forEach(e => {
+        ctx.save();
+        ctx.shadowColor = "#ff7b7b";
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = "#ff5a5a";
+        ctx.fillRect(e.x, e.y, e.w, e.h);
+        ctx.restore();
+      });
+
+      // boss
+      if (boss) boss.draw();
+
+      // boss bullets
+      bossBullets.forEach(bb => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.fillStyle = "#ffd166";
+        ctx.shadowColor = "#ffd166";
+        ctx.shadowBlur = 12;
+        ctx.arc(bb.x, bb.y, bb.r, 0, Math.PI*2);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      drawUI();
+
+      if (gameOver) {
+        ctx.fillStyle = "rgba(0,0,0,0.7)";
+        ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.textAlign = "center";
+        if (youWin) {
+          ctx.fillStyle = "#00ff95";
+          ctx.font = "60px Orbitron";
+          ctx.fillText("YOU WIN!", 400, 280);
+          ctx.font = "20px Orbitron";
+          ctx.fillStyle = "#00ffff";
+          ctx.fillText("Press ENTER to Play Again", 400, 330);
+        } else {
+          ctx.fillStyle = "red";
+          ctx.font = "60px Orbitron";
+          ctx.fillText("GAME OVER", 400, 300);
+          ctx.font = "20px Orbitron";
+          ctx.fillStyle = "#00ffff";
+          ctx.fillText("Press ENTER to Restart", 400, 350);
+        }
+      }
+    }
+
+    function loop() {
+      if (!gameStarted) return;
+      update();
+      draw();
+      if (!gameOver) requestAnimationFrame(loop);
+    }
+
+    // Utility collisions (safer defaults)
+    function rectOverlap(a, b) {
+      const aw = a.w ?? 1, ah = a.h ?? 1, bw = b.w ?? 1, bh = b.h ?? 1;
+      return a.x < b.x + bw && a.x + aw > b.x && a.y < b.y + bh && a.y + ah > b.y;
+    }
+    function circleRectOverlap(cx, cy, r, rect){
+      const rx = rect.x, ry = rect.y, rw = rect.w, rh = rect.h;
+      const testX = Math.max(rx, Math.min(cx, rx + rw));
+      const testY = Math.max(ry, Math.min(cy, ry + rh));
+      const dx = cx - testX, dy = cy - testY;
+      return (dx*dx + dy*dy) <= r*r;
+    }
+
+    // Start/Restart with Enter; unlock audio on the gesture
+    window.addEventListener("keydown", async e => {
+      if (e.key === "Enter") {
+        if (!audioStarted) {
+          await Tone.start();
+          audioStarted = true;
+        }
+        resetGame();
+      }
+    });
+
+    // initial splash
+    draw();
+  </script>
+</body>
+</html>
